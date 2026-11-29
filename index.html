@@ -252,6 +252,7 @@ const done = t => new Promise((res, rej) => { t.oncomplete = () => res(); t.oner
 const store = (n, m = 'readonly') => db.transaction(n, m).objectStore(n);
 const cfgGet = k => P(store('config').get(k));
 const cfgSet = (k, v) => P(store('config', 'readwrite').put(v, k));
+const cfgDel = k => P(store('config', 'readwrite').delete(k));
 
 /* ---------- التشفير ---------- */
 async function deriveKey(pass, salt, iter) {
@@ -288,6 +289,15 @@ async function saveFolders() { await cfgSet('folders', await foldersRec()); }
 // استرجاع رقم المجلد المنسي: يجرّب كل الأرقام على هذا الجهاز لين يفتح المجلد
 let recStop = false;
 async function recoverFolderPin(f) {
+  const rec = await cfgGet(frecKey(f.id));
+  if (rec) {
+    const c = await choose('نسيت رقم المجلد؟', [
+      { l: '🔑 عندي مفتاح الاسترجاع (من الإيميل)', v: 'code' },
+      { l: '🔍 جرّب الأرقام تلقائيًا', v: 'brute' },
+    ]);
+    if (c == null) return;
+    if (c === 'code') return recoverFolderWithCode(f, rec);
+  }
   const digits = await choose('المجلد مقفل برقم أرقام فقط. كم عدد أرقامه تقريبًا؟', [
     { l: '٤ أرقام (أسرع، ~نص ساعة)', v: 4 },
     { l: '٥ أرقام (~ساعتين-٣)', v: 5 },
@@ -407,6 +417,13 @@ async function createFolder() {
     const m = await pinMaterial(pin);
     Object.assign(f, { locked: true, salt: m.salt, viv: m.viv, vct: m.vct });
     fkeys.set(f.id, m.key);
+    folders.push(f); await saveFolders();
+    cur = f.id; render();
+    if (await choose('تبغى تسوي مفتاح استرجاع لرقم المجلد وترسله لإيميلك؟', [{ l: '📧 نعم', v: true }, { l: 'لاحقًا', v: false }])) {
+      busy++; try { await setupFolderRecovery(f, pin); } finally { busy--; lastActive = Date.now(); }
+    }
+    toast('تم إنشاء المجلد ✓');
+    return;
   }
   folders.push(f); await saveFolders();
   toast('تم إنشاء المجلد ✓');
@@ -446,7 +463,8 @@ function folderMenu() {
   const f = folder(cur); if (!f) return;
   actions(f.name, [
     { l: '✏️ تغيير الاسم', fn: renameFolder },
-    { l: f.locked ? '🔑 تغيير الرقم السري' : '🔒 إضافة رقم سري', fn: () => setPin(true) },
+    { l: f.locked ? '🔢 تغيير الرقم السري' : '🔒 إضافة رقم سري', fn: () => setPin(true) },
+    f.locked && { l: '📧 مفتاح استرجاع للإيميل', fn: makeFolderRecovery },
     f.locked && { l: '🔓 إزالة الرقم السري', fn: () => setPin(false) },
     { l: '🗑 حذف المجلد', fn: deleteFolder, danger: true },
   ].filter(Boolean));
@@ -465,10 +483,12 @@ async function setPin(on) {
       toast('جاري التجهيز…', 0);
       const m = await pinMaterial(pin);
       await rekeyFolder(fid, oldKey, m.key, { locked: true, salt: m.salt, viv: m.viv, vct: m.vct });
-      toast(f.locked ? 'تم حفظ الرقم السري ✓' : 'تم ✓');
+      await cfgDel(frecKey(fid));
+      toast(f.locked ? 'تم تغيير الرقم السري ✓ (سوّ مفتاح استرجاع جديد لو تبغى)' : 'تم ✓', 4000);
     } else {
       if (!confirm(`إزالة الرقم السري من «${f.name}»؟ ملفاته بتكون محمية بكلمة مرور الخزنة فقط.`)) return;
       await rekeyFolder(fid, oldKey, KEY, { locked: false, salt: null, viv: null, vct: null });
+      await cfgDel(frecKey(fid)); await cfgDel('rec_' + fid);
       toast('تمت إزالة الرقم السري ✓');
     }
     render();
@@ -486,6 +506,7 @@ async function deleteFolder() {
     const tr = db.transaction(['meta', 'blobs', 'config'], 'readwrite');
     ids.forEach(id => { tr.objectStore('meta').delete(id); tr.objectStore('blobs').delete(id); });
     tr.objectStore('config').put(frec, 'folders');
+    tr.objectStore('config').delete(frecKey(fid)); tr.objectStore('config').delete('rec_' + fid);
     await done(tr);
   } catch (e) { folders.splice(idx, 0, f); return toast('تعذّر حذف المجلد'); }
   items = items.filter(it => { if (it.fid === fid) { if (it.thumb) URL.revokeObjectURL(it.thumb); return false; } return true; });
@@ -551,6 +572,49 @@ async function setupRecovery(pw) {
   const mail = `mailto:${RECOVERY_EMAIL}?subject=${encodeURIComponent('مفتاح استرجاع خزنتي')}&body=${encodeURIComponent(body)}`;
   await showSecret({ title: '🔑 مفتاح الاسترجاع', text: `اضغط «إرسال لإيميلي» عشان يتجهّز إيميل لـ ${RECOVERY_EMAIL} فيه المفتاح، وأرسله لنفسك. أي أحد عنده هذا المفتاح يقدر يفتح الخزنة، فلا تعطيه أحد.`, value: code, mail });
 }
+// مفتاح استرجاع لمجلد مقفل: نخزّن رقمه السري مشفّرًا بمفتاح مشتق من كود عشوائي يُرسل للإيميل
+const frecKey = fid => 'frec_' + fid;
+async function setupFolderRecovery(f, pin) {
+  const code = newCode(), salt = crypto.getRandomValues(new Uint8Array(16));
+  toast('جاري تجهيز المفتاح…', 0);
+  const k = await deriveKey(normCode(code), salt, ITER);
+  const { iv, ct } = await encJSON(k, { pin });
+  await cfgSet(frecKey(f.id), { salt, iv, ct, at: Date.now() });
+  hideToast();
+  const body = `مفتاح استرجاع الرقم السري لمجلد «${f.name}» في «خزنتي»:\n\n${code}\n\nإذا نسيت رقم المجلد: افتح المجلد، اضغط «نسيت الرقم السري؟» ثم «عندي مفتاح الاسترجاع» واكتب هذا المفتاح.\n\nالمفتاح خاص بهذا الجهاز (${new Date().toLocaleDateString('ar-SA-u-ca-gregory-nu-latn')}).\nلا ترسل هذا الإيميل لأي أحد.`;
+  const mail = `mailto:${RECOVERY_EMAIL}?subject=${encodeURIComponent('مفتاح استرجاع مجلد ' + f.name)}&body=${encodeURIComponent(body)}`;
+  await showSecret({ title: '🔑 مفتاح استرجاع المجلد', text: `اضغط «إرسال لإيميلي» عشان يتجهّز إيميل لـ ${RECOVERY_EMAIL} فيه المفتاح، وأرسله لنفسك. أي أحد عنده هذا المفتاح يقدر يفتح المجلد، فلا تعطيه أحد.`, value: code, mail });
+}
+// من قائمة المجلد: يطلب الرقم السري للتأكيد ثم يجهّز مفتاح الاسترجاع
+async function makeFolderRecovery() {
+  const f = folder(cur); if (!f || !f.locked) return;
+  const pin = await ask({ title: `مفتاح استرجاع «${f.name}»`, text: 'للتأكيد اكتب الرقم السري للمجلد. أي مفتاح قديم لهذا المجلد بيتوقف.', type: 'password', num: true, ph: 'الرقم السري' });
+  if (pin == null) return;
+  try { const k = await deriveKey(pin, f.salt, ITER); await decJSON(k, f.viv, f.vct); }
+  catch { return toast('الرقم السري غير صحيح'); }
+  busy++; try { await setupFolderRecovery(f, pin); } finally { busy--; lastActive = Date.now(); }
+}
+// فتح مجلد بمفتاح الاسترجاع: يفك الرقم السري ثم يفتح فيه
+async function recoverFolderWithCode(f, rec) {
+  const pf = pinFails.get(f.id) || { n: 0, t: 0 };
+  const wait = pf.n >= 5 ? Math.min(3600, 30 * 2 ** (pf.n - 5)) * 1000 - (Date.now() - pf.t) : 0;
+  if (wait > 0) return toast(`محاولات خاطئة كثيرة. انتظر ${Math.ceil(wait / 1000)} ثانية`);
+  const code = await ask({ title: 'مفتاح الاسترجاع', text: 'اكتب مفتاح استرجاع هذا المجلد من إيميلك', ph: 'XXXX-XXXX-XXXX-XXXX-XXXX' });
+  if (code == null) return;
+  toast('جاري التحقق…', 0);
+  try {
+    const rk = await deriveKey(normCode(code), rec.salt, rec.iter || ITER);
+    const { pin } = await decJSON(rk, rec.iv, rec.ct);
+    const k = await deriveKey(pin, f.salt, ITER);
+    await decJSON(k, f.viv, f.vct);
+    pinFails.delete(f.id); fkeys.set(f.id, k); hideToast();
+    await showSecret({ title: '✓ تم فتح المجلد', text: 'هذا رقمه السري، احفظه.', value: pin });
+  } catch {
+    pinFails.set(f.id, { n: pf.n + 1, t: Date.now() });
+    toast('مفتاح الاسترجاع غير صحيح');
+  }
+}
+
 async function recoverWithCode(rec) {
   const f = (await cfgGet('fails')) || { n: 0, t: 0 };
   const wait = f.n >= 5 ? Math.min(3600, 30 * 2 ** (f.n - 5)) * 1000 - (Date.now() - f.t) : 0;
